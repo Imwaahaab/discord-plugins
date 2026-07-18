@@ -4,4066 +4,997 @@
  * @authorId 561902769783701535
  * @version 1.0.0
  * @description Give every direct message and group DM its own locally stored wallpaper.
- */
-
-/*
- * Copyright (c) 2026 Wahab
- * Licensed under the MIT License.
+ * @invite wgs
+ * @website https://github.com/Wahab/DMWallpapers
+ * @source https://github.com/Wahab/DMWallpapers/blob/main/DMWallpapers.plugin.js
  */
 
 module.exports = class DMWallpapers {
     constructor() {
         this.name = "DMWallpapers";
-        this.styleId = "dmw-styles";
+        this.version = "1.2.1";
+        this.api = new BdApi(this.name);
 
-        this.dbName = "DMWallpapersStorage";
-        this.dbVersion = 1;
-        this.imageStore = "images";
+        this.settingsKey = "channelSettings";
+        this.styleId = "styles";
+        this.maxImageBytes = 20 * 1024 * 1024;
+        this.acceptedImageTypes = new Set([
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif"
+        ]);
 
-        this.maxFileBytes =
-            20 * 1024 * 1024;
-
-        this.db = null;
-        this.started = false;
-
-        this.refreshFrame = null;
-        this.refreshGeneration = 0;
-
-        this.ChannelStore = null;
-        this.SelectedChannelStore = null;
-        this.UserStore = null;
-
-        this.channelListener = null;
-
-        this.cancelWaitForChat = null;
-        this.cancelRootWatch = null;
-        this.cancelButtonWatch = null;
-
-        this.currentChannel = null;
-        this.currentRoot = null;
-        this.currentButton = null;
-        this.currentBackground = null;
-        this.currentImageUrl = null;
-
-        this.modal = null;
-        this.modalKeyHandler = null;
-        this.modalPasteHandler = null;
-        this.modalPreviewUrl = null;
-
-        this.configs = {};
-        this.legacyWallpapers = null;
-
-        this.defaults = {
+        this.defaults = Object.freeze({
+            schemaVersion: 2,
             enabled: true,
             hasImage: false,
-
             opacity: 78,
             dim: 38,
             blur: 0,
             brightness: 100,
             saturation: 100,
-
             fit: "cover",
             position: "center center",
-
             overlayColor: "#000000",
-
             glass: true,
-            glassStrength: 78,
+            glassStrength: 78
+        });
 
-            imageName: "",
-            imageType: "",
-            imageSize: 0,
-            updatedAt: 0
-        };
+        this.validFits = new Set(["cover", "contain", "auto"]);
+        this.validPositions = new Set([
+            "center center",
+            "center top",
+            "center bottom",
+            "left center",
+            "right center"
+        ]);
+
+        this.started = false;
+        this.storage = null;
+        this.channelSettings = {};
+        this.selectedChannelStore = null;
+        this.channelStore = null;
+        this.removeChannelListener = null;
+        this.observer = null;
+        this.toolbarButton = null;
+        this.decoratedHost = null;
+        this.activeChannelId = null;
+        this.activeObjectUrl = null;
+        this.loadGeneration = 0;
+        this.refreshFrame = null;
+        this.pendingImageReload = false;
+        this.saveTimer = null;
+
+        this.onSelectedChannelChange = this.onSelectedChannelChange.bind(this);
     }
 
     async start() {
+        if (this.started) return;
+        this.started = true;
+
+        const {Data, Logger, UI, Webpack} = this.api;
+        const stored = this.safeDataLoad(Data, this.settingsKey);
+        const legacy = this.safeDataLoad(Data, "DMW_Settings") ?? this.safeDataLoad(Data, "configs");
+        this.channelSettings = this.readStoredSettings(stored ?? legacy);
+        if (!stored && legacy) Data.save(this.settingsKey, this.channelSettings);
+        this.storage = new WallpaperStorage("DMWallpapersStorage");
+
         try {
-            this.started = true;
-
-            this.ChannelStore =
-                BdApi.Webpack.getStore(
-                    "ChannelStore"
-                );
-
-            this.SelectedChannelStore =
-                BdApi.Webpack.getStore(
-                    "SelectedChannelStore"
-                );
-
-            this.UserStore =
-                BdApi.Webpack.getStore(
-                    "UserStore"
-                );
-
-            if (
-                !this.ChannelStore ||
-                !this.SelectedChannelStore
-            ) {
-                throw new Error(
-                    "Required Discord channel stores could not be found."
-                );
-            }
-
-            this.configs =
-                BdApi.Data.load(
-                    this.name,
-                    "configs"
-                ) || {};
-
-            /*
-             * Reads wallpapers from the old
-             * ChatWallpaperPerPerson plugin.
-             *
-             * Wallpapers are migrated automatically
-             * when their private DM is opened.
-             */
-            this.legacyWallpapers =
-                BdApi.Data.load(
-                    "ChatWallpaperPerPerson",
-                    "wallpapers"
-                ) || {};
-
-            BdApi.DOM.addStyle(
-                this.styleId,
-                this.css()
-            );
-
-            this.db =
-                await this.openDatabase();
-
-            if (!this.started) {
-                return;
-            }
-
-            this.channelListener = () =>
-                this.scheduleRefresh();
-
-            this.SelectedChannelStore
-                .addChangeListener?.(
-                    this.channelListener
-                );
-
-            this.scheduleRefresh();
-
-            BdApi.UI.showToast(
-                "DM Wallpapers enabled",
-                {
-                    type: "success"
-                }
-            );
+            await this.storage.open();
+        } catch (error) {
+            Logger.error("Could not open wallpaper storage.", error);
+            UI.showToast("DMWallpapers could not open local image storage.", {type: "error"});
         }
-        catch (error) {
-            console.error(
-                `[${this.name}] Failed to start`,
-                error
-            );
 
+        this.selectedChannelStore = Webpack.getStore("SelectedChannelStore");
+        this.channelStore = Webpack.getStore("ChannelStore");
+
+        if (!this.selectedChannelStore || !this.channelStore) {
+            Logger.error("Required Discord stores were not found.");
+            UI.showToast("DMWallpapers could not find Discord's channel stores.", {type: "error"});
             this.stop();
-
-            BdApi.UI.alert(
-                "DMWallpapers",
-                `The plugin could not start.\n\n${
-                    error?.message ||
-                    String(error)
-                }`
-            );
+            return;
         }
+
+        this.injectStyles();
+        this.attachChannelListener();
+        this.startObserver();
+        this.scheduleRefresh(true);
+        Logger.info(`Started v${this.version}.`);
     }
 
     stop() {
+        if (!this.started) return;
         this.started = false;
+        this.loadGeneration++;
 
-        this.refreshGeneration++;
-
-        if (this.channelListener) {
-            this.SelectedChannelStore
-                ?.removeChangeListener?.(
-                    this.channelListener
-                );
+        if (this.refreshFrame !== null) {
+            cancelAnimationFrame(this.refreshFrame);
+            this.refreshFrame = null;
         }
 
-        this.channelListener = null;
-
-        cancelAnimationFrame(
-            this.refreshFrame
-        );
-
-        this.refreshFrame = null;
-
-        this.cancelPendingWatchers();
-
-        this.closeModal({
-            restore: false
-        });
-
-        this.unmountCurrent({
-            revokeImage: true
-        });
-
-        try {
-            this.db?.close?.();
+        if (this.saveTimer !== null) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = null;
         }
-        catch (_) {}
 
-        this.db = null;
-
-        BdApi.DOM.removeStyle(
-            this.styleId
-        );
+        this.flushSettings();
+        this.removeChannelListener?.();
+        this.removeChannelListener = null;
+        this.observer?.disconnect();
+        this.observer = null;
+        this.removeToolbarButton();
+        this.clearAppearance();
+        this.storage?.close();
+        this.storage = null;
+        this.api.DOM.removeStyle(this.styleId);
+        this.api.Logger.info("Stopped.");
     }
 
-    scheduleRefresh() {
-        if (!this.started) {
+    attachChannelListener() {
+        const store = this.selectedChannelStore;
+        const unsubscribe = store?.addChangeListener?.(this.onSelectedChannelChange);
+
+        if (typeof unsubscribe === "function") {
+            this.removeChannelListener = unsubscribe;
             return;
         }
 
-        cancelAnimationFrame(
-            this.refreshFrame
-        );
-
-        this.refreshFrame =
-            requestAnimationFrame(() => {
-                this.refreshFrame = null;
-
-                void this.refresh();
-            });
+        if (typeof store?.removeChangeListener === "function") {
+            this.removeChannelListener = () => store.removeChangeListener(this.onSelectedChannelChange);
+        }
     }
 
-    async refresh() {
-        const generation =
-            ++this.refreshGeneration;
+    onSelectedChannelChange() {
+        this.scheduleRefresh(true);
+    }
 
-        const channelInfo =
-            this.getCurrentPrivateChannel();
+    startObserver() {
+        this.observer = new MutationObserver(() => this.scheduleRefresh(false));
+        this.observer.observe(document.body, {childList: true, subtree: true});
+    }
 
-        if (!channelInfo) {
-            this.closeModal({
-                restore: false
-            });
+    scheduleRefresh(reloadImage = false) {
+        if (!this.started) return;
+        this.pendingImageReload ||= reloadImage;
 
-            this.unmountCurrent({
-                revokeImage: true
-            });
+        if (this.refreshFrame !== null) return;
+        this.refreshFrame = requestAnimationFrame(() => {
+            this.refreshFrame = null;
+            const shouldReloadImage = this.pendingImageReload;
+            this.pendingImageReload = false;
+            void this.refresh(shouldReloadImage);
+        });
+    }
 
-            this.currentChannel = null;
+    async refresh(reloadImage) {
+        if (!this.started) return;
 
+        const channelId = this.getSelectedPrivateChannelId();
+        this.ensureToolbarButton(channelId);
+
+        if (!channelId) {
+            this.activeChannelId = null;
+            this.loadGeneration++;
+            this.clearAppearance();
             return;
         }
 
-        const changed =
-            this.currentChannel?.id !==
-            channelInfo.id;
+        const channelChanged = channelId !== this.activeChannelId;
+        this.activeChannelId = channelId;
 
-        if (changed) {
-            this.closeModal({
-                restore: false
-            });
-
-            this.unmountCurrent({
-                revokeImage: true
-            });
-
-            this.currentChannel =
-                channelInfo;
-
-            await this.migrateLegacyWallpaper(
-                channelInfo
-            );
-
-            if (
-                !this.started ||
-                generation !==
-                this.refreshGeneration
-            ) {
-                return;
-            }
-
-            await this.loadCurrentImage();
-
-            if (
-                !this.started ||
-                generation !==
-                this.refreshGeneration
-            ) {
-                return;
-            }
-        }
-        else {
-            this.currentChannel =
-                channelInfo;
+        if (channelChanged) {
+            this.replaceActiveObjectUrl(null);
+            if (this.decoratedHost) this.resetHost(this.decoratedHost);
         }
 
-        this.mountWhenReady();
+        if (channelChanged || reloadImage) {
+            await this.loadWallpaperForChannel(channelId);
+            return;
+        }
+
+        this.applyAppearance(channelId);
     }
 
-    getCurrentPrivateChannel() {
+    getSelectedPrivateChannelId() {
+        const store = this.selectedChannelStore;
         const channelId =
-            this.SelectedChannelStore
-                ?.getChannelId?.();
+            store?.getChannelId?.() ??
+            store?.getCurrentlySelectedChannelId?.() ??
+            store?.getMostRecentSelectedTextChannelId?.();
 
-        const channel =
-            channelId
-                ? this.ChannelStore
-                    ?.getChannel?.(
-                        channelId
-                    )
-                : null;
-
-        if (!channel) {
-            return null;
-        }
-
-        const type =
-            channel.type;
-
-        const isDirectMessage =
-            type === 1 ||
-            type === "DM";
-
-        const isGroupDirectMessage =
-            type === 3 ||
-            type === "GROUP_DM";
-
-        if (
-            !isDirectMessage &&
-            !isGroupDirectMessage
-        ) {
-            return null;
-        }
-
-        const recipients =
-            Array.isArray(
-                channel.recipients
-            )
-                ? channel.recipients
-                    .filter(Boolean)
-                : [];
-
-        const firstRecipient =
-            recipients[0];
-
-        const recipientId =
-            isDirectMessage
-                ? channel
-                    .getRecipientId?.() ||
-                (
-                    typeof firstRecipient ===
-                    "string"
-                        ? firstRecipient
-                        : firstRecipient?.id
-                ) ||
-                channel.recipientId ||
-                null
-                : null;
-
-        return {
-            id:
-                channel.id ||
-                channelId,
-
-            channel,
-
-            isDirectMessage,
-            isGroupDirectMessage,
-            recipientId,
-
-            title:
-                this.getChannelTitle(
-                    channel,
-                    isGroupDirectMessage,
-                    recipientId
-                )
-        };
+        if (!channelId) return null;
+        const channel = this.channelStore?.getChannel?.(channelId);
+        return this.isPrivateChannel(channel) ? channelId : null;
     }
 
-    getChannelTitle(
-        channel,
-        isGroupDirectMessage,
-        recipientId
-    ) {
-        if (isGroupDirectMessage) {
-            if (
-                channel.name?.trim()
-            ) {
-                return channel
-                    .name
-                    .trim();
-            }
+    isPrivateChannel(channel) {
+        if (!channel) return false;
+        if (typeof channel.isDM === "function" && channel.isDM()) return true;
+        if (typeof channel.isGroupDM === "function" && channel.isGroupDM()) return true;
+        return channel.type === 1 || channel.type === 3 || channel.type === "DM" || channel.type === "GROUP_DM";
+    }
 
-            const names =
-                (
-                    channel.recipients ||
-                    []
-                )
-                .map(recipient => {
-                    if (
-                        typeof recipient ===
-                        "string"
-                    ) {
-                        return this.UserStore
-                            ?.getUser?.(
-                                recipient
-                            );
-                    }
-
-                    return recipient;
-                })
-                .filter(Boolean)
-                .map(user =>
-                    user.globalName ||
-                    user.displayName ||
-                    user.username
-                )
-                .filter(Boolean);
-
-            return names.length
-                ? names.join(", ")
-                : "Group DM";
-        }
-
-        const user =
-            recipientId
-                ? this.UserStore
-                    ?.getUser?.(
-                        recipientId
-                    )
-                : null;
+    findChatHost() {
+        const messageList = document.querySelector('[data-list-id="chat-messages"]');
+        if (!messageList) return null;
 
         return (
-            user?.globalName ||
-            user?.displayName ||
-            user?.username ||
-            "Direct Message"
+            messageList.closest('main[class*="chat_"]') ??
+            messageList.closest('[class*="chat_"]') ??
+            messageList.closest("main")
         );
     }
 
-    mountWhenReady() {
-        if (
-            !this.started ||
-            !this.currentChannel
-        ) {
-            return;
-        }
+    findToolbar() {
+        const chatHost = this.findChatHost();
+        if (!chatHost) return null;
 
-        const messageList =
-            document.querySelector(
-                '[data-list-id="chat-messages"]'
-            );
-
-        if (!messageList) {
-            this.cancelWaitForChat?.();
-
-            this.cancelWaitForChat =
-                BdApi.DOM.onAdded(
-                    '[data-list-id="chat-messages"]',
-                    () => {
-                        this.cancelWaitForChat =
-                            null;
-
-                        this.scheduleRefresh();
-                    }
-                );
-
-            return;
-        }
-
-        const root =
-            messageList.closest(
-                '[class*="chatContent_"]'
-            ) ||
-            messageList.closest("main");
-
-        if (!root) {
-            return;
-        }
-
-        if (
-            this.currentRoot !== root
-        ) {
-            this.unmountSurfaceOnly();
-
-            this.currentRoot = root;
-
-            this.cancelRootWatch =
-                BdApi.DOM.onRemoved(
-                    root,
-                    () => {
-                        this.cancelRootWatch =
-                            null;
-
-                        this.currentRoot =
-                            null;
-
-                        this.currentBackground =
-                            null;
-
-                        this.currentButton =
-                            null;
-
-                        this.scheduleRefresh();
-                    }
-                );
-        }
-
-        this.currentRoot
-            .classList
-            .add("dmw-root");
-
-        this.ensureButton();
-        this.applyWallpaper();
+        return (
+            chatHost.querySelector('[class*="toolbar_"]') ??
+            chatHost.querySelector('[role="toolbar"]')
+        );
     }
 
-    ensureButton() {
-        if (
-            !this.currentRoot ||
-            !this.currentChannel
-        ) {
+    ensureToolbarButton(channelId) {
+        if (!channelId) {
+            this.removeToolbarButton();
             return;
         }
 
-        if (
-            this.currentButton
-                ?.isConnected
-        ) {
-            this.updateButtonState();
+        const toolbar = this.findToolbar();
+        if (!toolbar) return;
 
-            return;
-        }
+        if (!this.toolbarButton) this.toolbarButton = this.createToolbarButton();
+        if (this.toolbarButton.parentElement !== toolbar) toolbar.prepend(this.toolbarButton);
+    }
 
-        this.cancelButtonWatch?.();
-
-        this.cancelButtonWatch =
-            null;
-
-        const button =
-            document.createElement(
-                "button"
-            );
-
-        button.className =
-            "dmw-button";
-
-        button.type =
-            "button";
-
-        button.title =
-            "Change DM wallpaper";
-
-        button.setAttribute(
-            "aria-label",
-            "Change DM wallpaper"
-        );
-
+    createToolbarButton() {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "dmw-toolbar-button";
+        button.setAttribute("aria-label", "Edit DM wallpaper");
+        button.title = "Edit DM wallpaper";
         button.innerHTML = `
-            <svg
-                width="22"
-                height="22"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-            >
-                <path
-                    fill="currentColor"
-                    d="M4 3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H4Zm0 2h16v9.17l-3.59-3.58a2 2 0 0 0-2.82 0L6 18.17l-2-2V5Zm3.5 2A2.5 2.5 0 1 0 7.5 12a2.5 2.5 0 0 0 0-5Z"
-                />
+            <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M4 3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H4Zm0 2h16v9.17l-3.59-3.58a2 2 0 0 0-2.82 0L6 18.17l-2-2V5Zm3.5 2A2.5 2.5 0 1 0 7.5 12a2.5 2.5 0 0 0 0-5Z"/>
             </svg>
         `;
-
-        button.addEventListener(
-            "click",
-            () => this.openModal()
-        );
-
-        const chatContainer =
-            this.currentRoot.closest(
-                '[class*="chat_"]'
-            ) ||
-            this.currentRoot
-                .parentElement;
-
-        const toolbar =
-            chatContainer
-                ?.querySelector(
-                    '[class*="title_"] [class*="toolbar_"]'
-                ) ||
-            document.querySelector(
-                '[class*="chat_"] [class*="title_"] [class*="toolbar_"]'
-            );
-
-        if (toolbar) {
-            toolbar.prepend(
-                button
-            );
-        }
-        else {
-            button.classList.add(
-                "dmw-button-floating"
-            );
-
-            this.currentRoot.append(
-                button
-            );
-        }
-
-        this.currentButton =
-            button;
-
-        this.updateButtonState();
-
-        this.cancelButtonWatch =
-            BdApi.DOM.onRemoved(
-                button,
-                () => {
-                    this.cancelButtonWatch =
-                        null;
-
-                    if (
-                        this.started &&
-                        this.currentRoot
-                            ?.isConnected
-                    ) {
-                        this.currentButton =
-                            null;
-
-                        this.ensureButton();
-                    }
-                }
-            );
+        button.addEventListener("click", () => {
+            const channelId = this.getSelectedPrivateChannelId();
+            if (channelId) this.openEditor(channelId);
+        });
+        return button;
     }
 
-    updateButtonState() {
-        if (
-            !this.currentButton ||
-            !this.currentChannel
-        ) {
-            return;
-        }
-
-        const config =
-            this.getConfig(
-                this.currentChannel.id
-            );
-
-        const active =
-            Boolean(
-                config.enabled &&
-                config.hasImage &&
-                this.currentImageUrl
-            );
-
-        this.currentButton
-            .classList
-            .toggle(
-                "dmw-button-active",
-                active
-            );
-
-        this.currentButton.title =
-            active
-                ? "Edit this DM wallpaper"
-                : "Add a wallpaper to this DM";
+    removeToolbarButton() {
+        this.toolbarButton?.remove();
     }
 
-    async loadCurrentImage() {
-        this.revokeCurrentImageUrl();
+    async loadWallpaperForChannel(channelId) {
+        const generation = ++this.loadGeneration;
+        const settings = this.getSettings(channelId);
 
-        if (!this.currentChannel) {
-            return;
-        }
-
-        const config =
-            this.getConfig(
-                this.currentChannel.id
-            );
-
-        if (!config.hasImage) {
+        if (!settings.hasImage || !this.storage?.isAvailable) {
+            if (generation !== this.loadGeneration) return;
+            this.replaceActiveObjectUrl(null);
+            this.applyAppearance(channelId);
             return;
         }
 
         try {
-            const record =
-                await this.getImageRecord(
-                    this.currentChannel.id
-                );
+            const record = await this.storage.get(channelId);
+            if (generation !== this.loadGeneration || channelId !== this.activeChannelId || !this.started) return;
 
             if (!record?.blob) {
-                config.hasImage =
-                    false;
-
-                this.saveConfig(
-                    this.currentChannel.id,
-                    config
-                );
-
+                this.updateSettings(channelId, {...settings, hasImage: false, enabled: false}, false);
+                this.replaceActiveObjectUrl(null);
+                this.applyAppearance(channelId);
+                this.queueSettingsSave();
                 return;
             }
 
-            this.currentImageUrl =
-                URL.createObjectURL(
-                    record.blob
-                );
-        }
-        catch (error) {
-            console.error(
-                `[${this.name}] Could not load wallpaper`,
-                error
-            );
+            const nextUrl = URL.createObjectURL(record.blob);
+            if (generation !== this.loadGeneration || channelId !== this.activeChannelId || !this.started) {
+                URL.revokeObjectURL(nextUrl);
+                return;
+            }
 
-            BdApi.UI.showToast(
-                "Could not load this wallpaper",
-                {
-                    type: "error"
-                }
-            );
+            this.replaceActiveObjectUrl(nextUrl);
+            this.applyAppearance(channelId);
+        } catch (error) {
+            if (generation !== this.loadGeneration) return;
+            this.api.Logger.error(`Could not load wallpaper for channel ${channelId}.`, error);
+            this.replaceActiveObjectUrl(null);
+            this.applyAppearance(channelId);
         }
     }
 
-    applyWallpaper(
-        configOverride = null,
-        imageUrlOverride = undefined
-    ) {
-        if (
-            !this.currentRoot ||
-            !this.currentChannel
-        ) {
-            return;
-        }
+    replaceActiveObjectUrl(nextUrl) {
+        const previousUrl = this.activeObjectUrl;
+        this.activeObjectUrl = nextUrl;
+        if (previousUrl && previousUrl !== nextUrl) URL.revokeObjectURL(previousUrl);
+    }
 
-        const config =
-            configOverride ||
-            this.getConfig(
-                this.currentChannel.id
-            );
+    applyAppearance(channelId) {
+        if (!this.started || channelId !== this.activeChannelId) return;
+        const host = this.findChatHost();
+        if (!host) return;
 
-        const imageUrl =
-            imageUrlOverride === undefined
-                ? this.currentImageUrl
-                : imageUrlOverride;
+        if (this.decoratedHost && this.decoratedHost !== host) this.resetHost(this.decoratedHost);
+        this.decoratedHost = host;
 
-        const active =
-            Boolean(
-                config.enabled &&
-                config.hasImage &&
-                imageUrl
-            );
+        const settings = this.getSettings(channelId);
+        const active = Boolean(settings.enabled && settings.hasImage && this.activeObjectUrl);
 
-        this.currentRoot
-            .classList
-            .add("dmw-root");
-
-        this.currentRoot
-            .classList
-            .toggle(
-                "dmw-glass",
-                active &&
-                config.glass
-            );
-
-        this.currentRoot
-            .style
-            .setProperty(
-                "--dmw-glass-percent",
-                `${
-                    this.clamp(
-                        config.glassStrength,
-                        20,
-                        100
-                    )
-                }%`
-            );
-
-        let background =
-            this.currentRoot
-                .querySelector(
-                    ":scope > .dmw-background"
-                );
+        host.classList.toggle("dmw-chat-host", active);
+        host.classList.toggle("dmw-glass", active && settings.glass);
 
         if (!active) {
-            background?.remove();
-
-            this.currentBackground =
-                null;
-
-            this.updateButtonState();
-
+            this.clearHostVariables(host);
             return;
         }
 
-        if (!background) {
-            background =
-                document.createElement(
-                    "div"
-                );
-
-            background.className =
-                "dmw-background";
-
-            background.setAttribute(
-                "aria-hidden",
-                "true"
-            );
-
-            background.innerHTML = `
-                <div class="dmw-background-image"></div>
-                <div class="dmw-background-overlay"></div>
-            `;
-
-            this.currentRoot.prepend(
-                background
-            );
-        }
-
-        this.currentBackground =
-            background;
-
-        const image =
-            background.querySelector(
-                ".dmw-background-image"
-            );
-
-        const overlay =
-            background.querySelector(
-                ".dmw-background-overlay"
-            );
-
-        image.style.backgroundImage =
-            `url(${
-                JSON.stringify(
-                    imageUrl
-                )
-            })`;
-
-        image.style.backgroundSize =
-            config.fit;
-
-        image.style.backgroundPosition =
-            config.position;
-
-        image.style.opacity =
-            String(
-                this.clamp(
-                    config.opacity,
-                    0,
-                    100
-                ) / 100
-            );
-
-        image.style.filter = [
-            `blur(${
-                this.clamp(
-                    config.blur,
-                    0,
-                    30
-                )
-            }px)`,
-
-            `brightness(${
-                this.clamp(
-                    config.brightness,
-                    30,
-                    180
-                ) / 100
-            })`,
-
-            `saturate(${
-                this.clamp(
-                    config.saturation,
-                    0,
-                    200
-                ) / 100
-            })`
-        ].join(" ");
-
-        overlay.style.backgroundColor =
-            this.normaliseHex(
-                config.overlayColor
-            );
-
-        overlay.style.opacity =
-            String(
-                this.clamp(
-                    config.dim,
-                    0,
-                    95
-                ) / 100
-            );
-
-        this.updateButtonState();
+        host.style.setProperty("--dmw-image", `url("${this.activeObjectUrl}")`);
+        host.style.setProperty("--dmw-opacity", String(settings.opacity / 100));
+        host.style.setProperty("--dmw-dim", String(settings.dim / 100));
+        host.style.setProperty("--dmw-blur", `${settings.blur}px`);
+        host.style.setProperty("--dmw-brightness", String(settings.brightness / 100));
+        host.style.setProperty("--dmw-saturation", String(settings.saturation / 100));
+        host.style.setProperty("--dmw-fit", settings.fit);
+        host.style.setProperty("--dmw-position", settings.position);
+        host.style.setProperty("--dmw-overlay", settings.overlayColor);
+        host.style.setProperty("--dmw-glass-strength", `${settings.glassStrength}%`);
     }
 
-    getConfig(channelId) {
+    clearAppearance() {
+        this.loadGeneration++;
+        if (this.decoratedHost) this.resetHost(this.decoratedHost);
+        this.decoratedHost = null;
+        this.replaceActiveObjectUrl(null);
+    }
+
+    resetHost(host) {
+        host.classList.remove("dmw-chat-host", "dmw-glass");
+        this.clearHostVariables(host);
+    }
+
+    clearHostVariables(host) {
+        for (const name of [
+            "--dmw-image",
+            "--dmw-opacity",
+            "--dmw-dim",
+            "--dmw-blur",
+            "--dmw-brightness",
+            "--dmw-saturation",
+            "--dmw-fit",
+            "--dmw-position",
+            "--dmw-overlay",
+            "--dmw-glass-strength"
+        ]) {
+            host.style.removeProperty(name);
+        }
+    }
+
+    safeDataLoad(Data, key) {
+        try {
+            const value = Data.load(key);
+            return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+        } catch (error) {
+            this.api.Logger.warn(`Could not read stored data for ${key}.`, error);
+            return null;
+        }
+    }
+
+    readStoredSettings(value) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+        const result = {};
+
+        for (const [channelId, settings] of Object.entries(value)) {
+            if (!/^\d+$/.test(channelId)) continue;
+            result[channelId] = this.normalizeSettings(settings);
+        }
+
+        return result;
+    }
+
+    getSettings(channelId) {
+        return this.normalizeSettings(this.channelSettings[channelId]);
+    }
+
+    normalizeSettings(value) {
+        const settings = value && typeof value === "object" && !Array.isArray(value) ? value : {};
         return {
-            ...this.defaults,
-            ...(
-                this.configs[
-                    channelId
-                ] || {}
-            )
+            schemaVersion: this.defaults.schemaVersion,
+            enabled: typeof settings.enabled === "boolean" ? settings.enabled : this.defaults.enabled,
+            hasImage: typeof settings.hasImage === "boolean" ? settings.hasImage : this.defaults.hasImage,
+            opacity: this.clamp(settings.opacity, 0, 100, this.defaults.opacity),
+            dim: this.clamp(settings.dim, 0, 100, this.defaults.dim),
+            blur: this.clamp(settings.blur, 0, 30, this.defaults.blur),
+            brightness: this.clamp(settings.brightness, 25, 200, this.defaults.brightness),
+            saturation: this.clamp(settings.saturation, 0, 200, this.defaults.saturation),
+            fit: this.validFits.has(settings.fit) ? settings.fit : this.defaults.fit,
+            position: this.validPositions.has(settings.position) ? settings.position : this.defaults.position,
+            overlayColor: this.normalizeHex(settings.overlayColor, this.defaults.overlayColor),
+            glass: typeof settings.glass === "boolean" ? settings.glass : this.defaults.glass,
+            glassStrength: this.clamp(settings.glassStrength, 0, 100, this.defaults.glassStrength)
         };
     }
 
-    saveConfig(
-        channelId,
-        config
-    ) {
-        this.configs[channelId] = {
-            ...this.defaults,
-            ...config
-        };
-
-        BdApi.Data.save(
-            this.name,
-            "configs",
-            this.configs
-        );
+    clamp(value, min, max, fallback) {
+        return Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
     }
 
-    deleteConfig(channelId) {
-        delete this.configs[
-            channelId
-        ];
-
-        BdApi.Data.save(
-            this.name,
-            "configs",
-            this.configs
-        );
+    normalizeHex(value, fallback) {
+        return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
     }
 
-    openModal() {
-        if (
-            !this.currentChannel ||
-            !this.currentRoot
-        ) {
-            return;
+    updateSettings(channelId, nextSettings, persist = true) {
+        const normalized = this.normalizeSettings(nextSettings);
+        this.channelSettings[channelId] = normalized;
+
+        if (persist) this.queueSettingsSave();
+        if (channelId === this.activeChannelId) this.applyAppearance(channelId);
+        return normalized;
+    }
+
+    queueSettingsSave() {
+        if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+        this.saveTimer = setTimeout(() => {
+            this.saveTimer = null;
+            this.flushSettings();
+        }, 180);
+    }
+
+    flushSettings() {
+        if (!this.channelSettings || !this.api) return;
+        try {
+            this.api.Data.save(this.settingsKey, this.channelSettings);
+        } catch (error) {
+            this.api.Logger.error("Could not save settings.", error);
         }
+    }
 
-        this.closeModal({
-            restore: false
+    async setWallpaperImage(channelId, file) {
+        if (!this.storage?.isAvailable) throw new Error("Image storage is unavailable.");
+        if (!(file instanceof Blob)) throw new TypeError("The selected file is invalid.");
+        if (!this.acceptedImageTypes.has(file.type)) throw new Error("Unsupported image format.");
+        if (file.size <= 0) throw new Error("The selected image is empty.");
+        if (file.size > this.maxImageBytes) throw new Error("Image must be smaller than 20 MB.");
+
+        await this.storage.put(channelId, file);
+        const next = this.updateSettings(channelId, {
+            ...this.getSettings(channelId),
+            hasImage: true,
+            enabled: true
+        });
+        this.scheduleRefresh(true);
+        return next;
+    }
+
+    async removeWallpaperImage(channelId) {
+        if (!this.storage?.isAvailable) throw new Error("Image storage is unavailable.");
+        await this.storage.remove(channelId);
+
+        const next = this.updateSettings(channelId, {
+            ...this.getSettings(channelId),
+            hasImage: false,
+            enabled: false
         });
 
-        const channelId =
-            this.currentChannel.id;
-
-        const originalConfig =
-            this.getConfig(
-                channelId
-            );
-
-        const originalImageUrl =
-            this.currentImageUrl;
-
-        const draft = {
-            ...originalConfig
-        };
-
-        let pendingBlob =
-            null;
-
-        let pendingMeta =
-            null;
-
-        let previewUrl =
-            originalImageUrl;
-
-        const overlay =
-            document.createElement(
-                "div"
-            );
-
-        overlay.className =
-            "dmw-modal-layer";
-
-        overlay.innerHTML = `
-            <div
-                class="dmw-modal"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="dmw-title"
-            >
-                <header class="dmw-modal-header">
-                    <div>
-                        <h2 id="dmw-title">
-                            DM Wallpaper
-                        </h2>
-
-                        <p>
-                            ${
-                                this.escape(
-                                    this.currentChannel
-                                        .title
-                                )
-                            }
-                            · stored locally on your device
-                        </p>
-                    </div>
-
-                    <button
-                        class="dmw-icon-button dmw-close"
-                        type="button"
-                        aria-label="Close"
-                    >
-                        ×
-                    </button>
-                </header>
-
-                <div class="dmw-modal-content">
-                    <section class="dmw-preview-column">
-                        <div class="dmw-preview">
-                            <div class="dmw-preview-image"></div>
-                            <div class="dmw-preview-overlay"></div>
-
-                            <div class="dmw-preview-interface">
-                                <div class="dmw-preview-title">
-                                    ${
-                                        this.escape(
-                                            this.currentChannel
-                                                .title
-                                        )
-                                    }
-                                </div>
-
-                                <div class="dmw-preview-messages">
-                                    <div class="dmw-preview-message">
-                                        Every private conversation can have its own wallpaper.
-                                    </div>
-
-                                    <div class="dmw-preview-message dmw-preview-message-self">
-                                        Only you can see your selected image.
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <button
-                            class="dmw-drop-zone"
-                            type="button"
-                        >
-                            <strong>
-                                Choose or drop an image
-                            </strong>
-
-                            <span>
-                                PNG, JPG, WEBP or GIF
-                                · up to
-                                ${
-                                    this.formatBytes(
-                                        this.maxFileBytes
-                                    )
-                                }
-                            </span>
-
-                            <small class="dmw-file-information">
-                                ${
-                                    draft.hasImage
-                                        ? this.escape(
-                                            draft.imageName ||
-                                            "Saved wallpaper"
-                                        )
-                                        : "No image selected"
-                                }
-                            </small>
-                        </button>
-
-                        <input
-                            class="dmw-file-input"
-                            type="file"
-                            accept="image/png,image/jpeg,image/webp,image/gif"
-                            hidden
-                        >
-                    </section>
-
-                    <section class="dmw-options-column">
-                        <div class="dmw-option-card">
-                            <h3>
-                                DISPLAY
-                            </h3>
-
-                            ${
-                                this.checkboxControl(
-                                    "enabled",
-                                    "Enable wallpaper",
-                                    draft.enabled
-                                )
-                            }
-
-                            ${
-                                this.checkboxControl(
-                                    "glass",
-                                    "Glass message box",
-                                    draft.glass
-                                )
-                            }
-                        </div>
-
-                        <div class="dmw-option-card">
-                            <h3>
-                                IMAGE
-                            </h3>
-
-                            ${
-                                this.selectControl(
-                                    "fit",
-                                    "Image size",
-                                    [
-                                        [
-                                            "cover",
-                                            "Cover"
-                                        ],
-                                        [
-                                            "contain",
-                                            "Contain"
-                                        ],
-                                        [
-                                            "auto",
-                                            "Original size"
-                                        ],
-                                        [
-                                            "100% 100%",
-                                            "Stretch"
-                                        ]
-                                    ],
-                                    draft.fit
-                                )
-                            }
-
-                            ${
-                                this.selectControl(
-                                    "position",
-                                    "Position",
-                                    [
-                                        [
-                                            "center center",
-                                            "Center"
-                                        ],
-                                        [
-                                            "center top",
-                                            "Top"
-                                        ],
-                                        [
-                                            "center bottom",
-                                            "Bottom"
-                                        ],
-                                        [
-                                            "left center",
-                                            "Left"
-                                        ],
-                                        [
-                                            "right center",
-                                            "Right"
-                                        ],
-                                        [
-                                            "left top",
-                                            "Top left"
-                                        ],
-                                        [
-                                            "right top",
-                                            "Top right"
-                                        ],
-                                        [
-                                            "left bottom",
-                                            "Bottom left"
-                                        ],
-                                        [
-                                            "right bottom",
-                                            "Bottom right"
-                                        ]
-                                    ],
-                                    draft.position
-                                )
-                            }
-                        </div>
-
-                        <div class="dmw-option-card">
-                            <h3>
-                                APPEARANCE
-                            </h3>
-
-                            ${
-                                this.rangeControl(
-                                    "opacity",
-                                    "Image opacity",
-                                    0,
-                                    100,
-                                    draft.opacity,
-                                    "%"
-                                )
-                            }
-
-                            ${
-                                this.rangeControl(
-                                    "dim",
-                                    "Dark overlay",
-                                    0,
-                                    95,
-                                    draft.dim,
-                                    "%"
-                                )
-                            }
-
-                            ${
-                                this.rangeControl(
-                                    "blur",
-                                    "Blur",
-                                    0,
-                                    30,
-                                    draft.blur,
-                                    " px"
-                                )
-                            }
-
-                            ${
-                                this.rangeControl(
-                                    "brightness",
-                                    "Brightness",
-                                    30,
-                                    180,
-                                    draft.brightness,
-                                    "%"
-                                )
-                            }
-
-                            ${
-                                this.rangeControl(
-                                    "saturation",
-                                    "Saturation",
-                                    0,
-                                    200,
-                                    draft.saturation,
-                                    "%"
-                                )
-                            }
-
-                            ${
-                                this.rangeControl(
-                                    "glassStrength",
-                                    "Glass strength",
-                                    20,
-                                    100,
-                                    draft.glassStrength,
-                                    "%"
-                                )
-                            }
-
-                            <label class="dmw-color-control">
-                                <span>
-                                    Overlay color
-                                </span>
-
-                                <input
-                                    data-color="overlayColor"
-                                    type="color"
-                                    value="${
-                                        this.normaliseHex(
-                                            draft.overlayColor
-                                        )
-                                    }"
-                                >
-                            </label>
-                        </div>
-                    </section>
-                </div>
-
-                <footer class="dmw-modal-footer">
-                    <button
-                        class="dmw-action dmw-action-danger dmw-remove"
-                        type="button"
-                    >
-                        Remove wallpaper
-                    </button>
-
-                    <div class="dmw-footer-actions">
-                        <button
-                            class="dmw-action dmw-cancel"
-                            type="button"
-                        >
-                            Cancel
-                        </button>
-
-                        <button
-                            class="dmw-action dmw-action-primary dmw-save"
-                            type="button"
-                        >
-                            Save
-                        </button>
-                    </div>
-                </footer>
-            </div>
-        `;
-
-        const previewImage =
-            overlay.querySelector(
-                ".dmw-preview-image"
-            );
-
-        const previewOverlay =
-            overlay.querySelector(
-                ".dmw-preview-overlay"
-            );
-
-        const dropZone =
-            overlay.querySelector(
-                ".dmw-drop-zone"
-            );
-
-        const fileInput =
-            overlay.querySelector(
-                ".dmw-file-input"
-            );
-
-        const fileInformation =
-            overlay.querySelector(
-                ".dmw-file-information"
-            );
-
-        const saveButton =
-            overlay.querySelector(
-                ".dmw-save"
-            );
-
-        const removeButton =
-            overlay.querySelector(
-                ".dmw-remove"
-            );
-
-        const render = () => {
-            previewImage
-                .style
-                .backgroundImage =
-                previewUrl
-                    ? `url(${
-                        JSON.stringify(
-                            previewUrl
-                        )
-                    })`
-                    : "none";
-
-            previewImage
-                .style
-                .backgroundSize =
-                draft.fit;
-
-            previewImage
-                .style
-                .backgroundPosition =
-                draft.position;
-
-            previewImage
-                .style
-                .opacity =
-                String(
-                    draft.enabled
-                        ? this.clamp(
-                            draft.opacity,
-                            0,
-                            100
-                        ) / 100
-                        : 0
-                );
-
-            previewImage
-                .style
-                .filter = [
-                    `blur(${
-                        this.clamp(
-                            draft.blur,
-                            0,
-                            30
-                        )
-                    }px)`,
-
-                    `brightness(${
-                        this.clamp(
-                            draft.brightness,
-                            30,
-                            180
-                        ) / 100
-                    })`,
-
-                    `saturate(${
-                        this.clamp(
-                            draft.saturation,
-                            0,
-                            200
-                        ) / 100
-                    })`
-                ].join(" ");
-
-            previewOverlay
-                .style
-                .backgroundColor =
-                this.normaliseHex(
-                    draft.overlayColor
-                );
-
-            previewOverlay
-                .style
-                .opacity =
-                String(
-                    draft.enabled
-                        ? this.clamp(
-                            draft.dim,
-                            0,
-                            95
-                        ) / 100
-                        : 0.72
-                );
-
-            removeButton.disabled =
-                !draft.hasImage &&
-                !pendingBlob;
-
-            saveButton.disabled =
-                !draft.hasImage &&
-                !pendingBlob;
-
-            if (
-                this.currentChannel?.id ===
-                channelId
-            ) {
-                this.applyWallpaper(
-                    draft,
-                    previewUrl
-                );
-            }
-        };
-
-        overlay
-            .querySelectorAll(
-                "[data-range]"
-            )
-            .forEach(input => {
-                input.addEventListener(
-                    "input",
-                    () => {
-                        const key =
-                            input.dataset
-                                .range;
-
-                        draft[key] =
-                            Number(
-                                input.value
-                            );
-
-                        const value =
-                            overlay
-                                .querySelector(
-                                    `[data-value="${key}"]`
-                                );
-
-                        if (value) {
-                            value.textContent =
-                                `${
-                                    input.value
-                                }${
-                                    input.dataset
-                                        .suffix ||
-                                    ""
-                                }`;
-                        }
-
-                        render();
-                    }
-                );
-            });
-
-        overlay
-            .querySelectorAll(
-                "[data-select]"
-            )
-            .forEach(select => {
-                select.addEventListener(
-                    "change",
-                    () => {
-                        draft[
-                            select.dataset
-                                .select
-                        ] =
-                            select.value;
-
-                        render();
-                    }
-                );
-            });
-
-        overlay
-            .querySelectorAll(
-                "[data-check]"
-            )
-            .forEach(input => {
-                input.addEventListener(
-                    "change",
-                    () => {
-                        draft[
-                            input.dataset
-                                .check
-                        ] =
-                            input.checked;
-
-                        render();
-                    }
-                );
-            });
-
-        overlay
-            .querySelectorAll(
-                "[data-color]"
-            )
-            .forEach(input => {
-                input.addEventListener(
-                    "input",
-                    () => {
-                        draft[
-                            input.dataset
-                                .color
-                        ] =
-                            input.value;
-
-                        render();
-                    }
-                );
-            });
-
-        const chooseFile = () =>
-            fileInput.click();
-
-        dropZone.addEventListener(
-            "click",
-            chooseFile
-        );
-
-        const loadFile =
-            async file => {
-                if (!file) {
-                    return;
-                }
-
-                if (
-                    !file.type
-                        .startsWith(
-                            "image/"
-                        )
-                ) {
-                    BdApi.UI.showToast(
-                        "Please choose an image file",
-                        {
-                            type: "error"
-                        }
-                    );
-
-                    return;
-                }
-
-                if (
-                    file.size >
-                    this.maxFileBytes
-                ) {
-                    BdApi.UI.showToast(
-                        `The image must be ${
-                            this.formatBytes(
-                                this.maxFileBytes
-                            )
-                        } or smaller`,
-                        {
-                            type: "error"
-                        }
-                    );
-
-                    return;
-                }
-
-                try {
-                    saveButton.disabled =
-                        true;
-
-                    saveButton.textContent =
-                        "Processing…";
-
-                    const result =
-                        await this.prepareImage(
-                            file
-                        );
-
-                    if (
-                        this.modalPreviewUrl
-                    ) {
-                        URL.revokeObjectURL(
-                            this.modalPreviewUrl
-                        );
-                    }
-
-                    pendingBlob =
-                        result.blob;
-
-                    pendingMeta =
-                        result.meta;
-
-                    this.modalPreviewUrl =
-                        URL.createObjectURL(
-                            result.blob
-                        );
-
-                    previewUrl =
-                        this.modalPreviewUrl;
-
-                    draft.enabled =
-                        true;
-
-                    draft.hasImage =
-                        true;
-
-                    draft.imageName =
-                        result.meta.name;
-
-                    draft.imageType =
-                        result.meta.type;
-
-                    draft.imageSize =
-                        result.meta.size;
-
-                    draft.updatedAt =
-                        Date.now();
-
-                    const enabled =
-                        overlay
-                            .querySelector(
-                                '[data-check="enabled"]'
-                            );
-
-                    if (enabled) {
-                        enabled.checked =
-                            true;
-                    }
-
-                    fileInformation
-                        .textContent =
-                        `${
-                            result.meta.name
-                        } · ${
-                            this.formatBytes(
-                                result.meta.size
-                            )
-                        }`;
-
-                    render();
-
-                    BdApi.UI.showToast(
-                        "Wallpaper ready to save",
-                        {
-                            type: "success"
-                        }
-                    );
-                }
-                catch (error) {
-                    console.error(
-                        `[${this.name}] Could not process image`,
-                        error
-                    );
-
-                    BdApi.UI.showToast(
-                        error?.message ||
-                        "Could not process this image",
-                        {
-                            type: "error"
-                        }
-                    );
-                }
-                finally {
-                    saveButton.textContent =
-                        "Save";
-
-                    render();
-                }
-            };
-
-        fileInput.addEventListener(
-            "change",
-            () => {
-                void loadFile(
-                    fileInput
-                        .files?.[0]
-                );
-
-                fileInput.value =
-                    "";
-            }
-        );
-
-        dropZone.addEventListener(
-            "dragover",
-            event => {
-                event.preventDefault();
-
-                dropZone
-                    .classList
-                    .add(
-                        "dmw-drop-zone-active"
-                    );
-            }
-        );
-
-        dropZone.addEventListener(
-            "dragleave",
-            () => {
-                dropZone
-                    .classList
-                    .remove(
-                        "dmw-drop-zone-active"
-                    );
-            }
-        );
-
-        dropZone.addEventListener(
-            "drop",
-            event => {
-                event.preventDefault();
-
-                dropZone
-                    .classList
-                    .remove(
-                        "dmw-drop-zone-active"
-                    );
-
-                void loadFile(
-                    event
-                        .dataTransfer
-                        ?.files?.[0]
-                );
-            }
-        );
-
-        const cancel = () => {
-            if (
-                this.currentChannel?.id ===
-                channelId
-            ) {
-                this.applyWallpaper(
-                    originalConfig,
-                    originalImageUrl
-                );
-            }
-
-            this.closeModal({
-                restore: false
-            });
-        };
-
-        overlay
-            .querySelector(
-                ".dmw-close"
-            )
-            .addEventListener(
-                "click",
-                cancel
-            );
-
-        overlay
-            .querySelector(
-                ".dmw-cancel"
-            )
-            .addEventListener(
-                "click",
-                cancel
-            );
-
-        overlay.addEventListener(
-            "mousedown",
-            event => {
-                if (
-                    event.target ===
-                    overlay
-                ) {
-                    cancel();
-                }
-            }
-        );
-
-        saveButton.addEventListener(
-            "click",
-            async () => {
-                if (
-                    !draft.hasImage &&
-                    !pendingBlob
-                ) {
-                    BdApi.UI.showToast(
-                        "Choose an image first",
-                        {
-                            type: "error"
-                        }
-                    );
-
-                    return;
-                }
-
-                try {
-                    saveButton.disabled =
-                        true;
-
-                    saveButton.textContent =
-                        "Saving…";
-
-                    if (pendingBlob) {
-                        await this
-                            .putImageRecord(
-                                channelId,
-                                pendingBlob,
-                                pendingMeta
-                            );
-                    }
-
-                    this.saveConfig(
-                        channelId,
-                        draft
-                    );
-
-                    if (
-                        this.currentChannel
-                            ?.id ===
-                        channelId
-                    ) {
-                        if (
-                            pendingBlob &&
-                            this.modalPreviewUrl
-                        ) {
-                            this.revokeCurrentImageUrl();
-
-                            this.currentImageUrl =
-                                this.modalPreviewUrl;
-
-                            this.modalPreviewUrl =
-                                null;
-                        }
-
-                        this.applyWallpaper();
-                    }
-
-                    this.closeModal({
-                        restore: false
-                    });
-
-                    BdApi.UI.showToast(
-                        "Wallpaper saved for this DM",
-                        {
-                            type: "success"
-                        }
-                    );
-                }
-                catch (error) {
-                    console.error(
-                        `[${this.name}] Could not save wallpaper`,
-                        error
-                    );
-
-                    BdApi.UI.showToast(
-                        "Could not save this wallpaper",
-                        {
-                            type: "error"
-                        }
-                    );
-
-                    saveButton.disabled =
-                        false;
-
-                    saveButton.textContent =
-                        "Save";
-                }
-            }
-        );
-
-        removeButton.addEventListener(
-            "click",
-            () => {
-                BdApi.UI
-                    .showConfirmationModal(
-                        "Remove this wallpaper?",
-                        "The stored image and its settings will be deleted from this device.",
-                        {
-                            danger: true,
-
-                            confirmText:
-                                "Remove",
-
-                            cancelText:
-                                "Cancel",
-
-                            onConfirm:
-                                async () => {
-                                    try {
-                                        await this
-                                            .deleteImageRecord(
-                                                channelId
-                                            );
-
-                                        this.deleteConfig(
-                                            channelId
-                                        );
-
-                                        if (
-                                            this.currentChannel
-                                                ?.id ===
-                                            channelId
-                                        ) {
-                                            this.revokeCurrentImageUrl();
-
-                                            this.currentImageUrl =
-                                                null;
-
-                                            this.applyWallpaper(
-                                                this.defaults,
-                                                null
-                                            );
-                                        }
-
-                                        this.closeModal({
-                                            restore: false
-                                        });
-
-                                        BdApi.UI
-                                            .showToast(
-                                                "Wallpaper removed",
-                                                {
-                                                    type: "success"
-                                                }
-                                            );
-                                    }
-                                    catch (error) {
-                                        console.error(
-                                            `[${this.name}] Could not remove wallpaper`,
-                                            error
-                                        );
-
-                                        BdApi.UI
-                                            .showToast(
-                                                "Could not remove this wallpaper",
-                                                {
-                                                    type: "error"
-                                                }
-                                            );
-                                    }
-                                }
-                        }
-                    );
-            }
-        );
-
-        this.modalKeyHandler =
-            event => {
-                if (
-                    event.key ===
-                    "Escape"
-                ) {
-                    cancel();
-                }
-            };
-
-        this.modalPasteHandler =
-            event => {
-                const file =
-                    [
-                        ...(
-                            event
-                                .clipboardData
-                                ?.items ||
-                            []
-                        )
-                    ]
-                    .find(item =>
-                        item.type
-                            .startsWith(
-                                "image/"
-                            )
-                    )
-                    ?.getAsFile?.();
-
-                if (file) {
-                    event.preventDefault();
-
-                    void loadFile(
-                        file
-                    );
-                }
-            };
-
-        document.addEventListener(
-            "keydown",
-            this.modalKeyHandler
-        );
-
-        document.addEventListener(
-            "paste",
-            this.modalPasteHandler
-        );
-
-        document.body.append(
-            overlay
-        );
-
-        this.modal =
-            overlay;
-
-        render();
+        if (channelId === this.activeChannelId) {
+            this.replaceActiveObjectUrl(null);
+            this.applyAppearance(channelId);
+        }
+
+        return next;
     }
 
-    closeModal({
-        restore = false
-    } = {}) {
-        if (
-            restore &&
-            this.currentChannel
-        ) {
-            this.applyWallpaper();
-        }
-
-        if (
-            this.modalKeyHandler
-        ) {
-            document
-                .removeEventListener(
-                    "keydown",
-                    this.modalKeyHandler
-                );
-        }
-
-        if (
-            this.modalPasteHandler
-        ) {
-            document
-                .removeEventListener(
-                    "paste",
-                    this.modalPasteHandler
-                );
-        }
-
-        this.modalKeyHandler =
-            null;
-
-        this.modalPasteHandler =
-            null;
-
-        this.modal?.remove();
-
-        this.modal =
-            null;
-
-        if (
-            this.modalPreviewUrl
-        ) {
-            URL.revokeObjectURL(
-                this.modalPreviewUrl
-            );
-
-            this.modalPreviewUrl =
-                null;
-        }
+    resetChannelSettings(channelId) {
+        const current = this.getSettings(channelId);
+        return this.updateSettings(channelId, {
+            ...this.defaults,
+            hasImage: current.hasImage,
+            enabled: current.hasImage
+        });
     }
 
-    async prepareImage(file) {
-        /*
-         * GIF files remain untouched
-         * to preserve their animation.
-         */
-        if (
-            file.type ===
-            "image/gif"
-        ) {
-            return {
-                blob: file,
-
-                meta: {
-                    name:
-                        file.name ||
-                        "wallpaper.gif",
-
-                    type:
-                        file.type,
-
-                    size:
-                        file.size,
-
-                    originalSize:
-                        file.size
-                }
-            };
-        }
-
-        const sourceUrl =
-            URL.createObjectURL(
-                file
-            );
-
-        try {
-            const image =
-                await new Promise(
-                    (
-                        resolve,
-                        reject
-                    ) => {
-                        const element =
-                            new Image();
-
-                        element.onload =
-                            () =>
-                                resolve(
-                                    element
-                                );
-
-                        element.onerror =
-                            () =>
-                                reject(
-                                    new Error(
-                                        "The selected image could not be decoded."
-                                    )
-                                );
-
-                        element.src =
-                            sourceUrl;
-                    }
-                );
-
-            const maxWidth =
-                2560;
-
-            const maxHeight =
-                1440;
-
-            const scale =
-                Math.min(
-                    1,
-
-                    maxWidth /
-                    image.naturalWidth,
-
-                    maxHeight /
-                    image.naturalHeight
-                );
-
-            const width =
-                Math.max(
-                    1,
-
-                    Math.round(
-                        image.naturalWidth *
-                        scale
-                    )
-                );
-
-            const height =
-                Math.max(
-                    1,
-
-                    Math.round(
-                        image.naturalHeight *
-                        scale
-                    )
-                );
-
-            const canvas =
-                document.createElement(
-                    "canvas"
-                );
-
-            canvas.width =
-                width;
-
-            canvas.height =
-                height;
-
-            const context =
-                canvas.getContext(
-                    "2d",
-                    {
-                        alpha: true
-                    }
-                );
-
-            if (!context) {
-                throw new Error(
-                    "Image processing is unavailable on this Discord installation."
-                );
-            }
-
-            context.imageSmoothingEnabled =
-                true;
-
-            context.imageSmoothingQuality =
-                "high";
-
-            context.drawImage(
-                image,
-                0,
-                0,
-                width,
-                height
-            );
-
-            const outputType =
-                "image/webp";
-
-            const blob =
-                await new Promise(
-                    (
-                        resolve,
-                        reject
-                    ) => {
-                        canvas.toBlob(
-                            result =>
-                                result
-                                    ? resolve(
-                                        result
-                                    )
-                                    : reject(
-                                        new Error(
-                                            "The image could not be compressed."
-                                        )
-                                    ),
-
-                            outputType,
-                            0.9
-                        );
-                    }
-                );
-
-            return {
-                blob,
-
-                meta: {
-                    name:
-                        this.replaceExtension(
-                            file.name ||
-                            "wallpaper",
-                            "webp"
-                        ),
-
-                    type:
-                        outputType,
-
-                    size:
-                        blob.size,
-
-                    originalSize:
-                        file.size,
-
-                    width,
-                    height
-                }
-            };
-        }
-        finally {
-            URL.revokeObjectURL(
-                sourceUrl
-            );
-        }
-    }
-
-    async migrateLegacyWallpaper(
-        channelInfo
-    ) {
-        if (
-            !channelInfo
-                .isDirectMessage ||
-            !channelInfo
-                .recipientId
-        ) {
+    openEditor(channelId) {
+        if (!this.storage?.isAvailable) {
+            this.api.UI.showToast("Local image storage is unavailable.", {type: "error"});
             return;
         }
 
-        if (
-            this.configs[
-                channelInfo.id
-            ]?.hasImage
-        ) {
-            return;
-        }
-
-        const legacy =
-            this.legacyWallpapers
-                ?.[
-                    channelInfo
-                        .recipientId
-                ];
-
-        if (
-            !legacy?.image ||
-            !String(
-                legacy.image
-            ).startsWith(
-                "data:image/"
-            )
-        ) {
-            return;
-        }
-
-        try {
-            const response =
-                await fetch(
-                    legacy.image
-                );
-
-            const blob =
-                await response.blob();
-
-            await this.putImageRecord(
-                channelInfo.id,
-                blob,
-                {
-                    name:
-                        "migrated-wallpaper",
-
-                    type:
-                        blob.type ||
-                        "image/webp",
-
-                    size:
-                        blob.size,
-
-                    originalSize:
-                        blob.size
-                }
-            );
-
-            const {
-                image: _removedImage,
-                ...legacySettings
-            } = legacy;
-
-            this.saveConfig(
-                channelInfo.id,
-                {
-                    ...this.defaults,
-                    ...legacySettings,
-
-                    hasImage:
-                        true,
-
-                    imageName:
-                        "Migrated wallpaper",
-
-                    imageType:
-                        blob.type ||
-                        "image/webp",
-
-                    imageSize:
-                        blob.size,
-
-                    updatedAt:
-                        Date.now()
-                }
-            );
-
-            delete this
-                .legacyWallpapers[
-                    channelInfo
-                        .recipientId
-                ];
-
-            BdApi.Data.save(
-                "ChatWallpaperPerPerson",
-                "wallpapers",
-                this.legacyWallpapers
-            );
-
-            BdApi.UI.showToast(
-                "Your previous DM wallpaper was migrated",
-                {
-                    type: "success"
-                }
-            );
-        }
-        catch (error) {
-            console.error(
-                `[${this.name}] Legacy migration failed`,
-                error
-            );
-        }
-    }
-
-    openDatabase() {
-        return new Promise(
-            (
-                resolve,
-                reject
-            ) => {
-                const request =
-                    indexedDB.open(
-                        this.dbName,
-                        this.dbVersion
-                    );
-
-                request.onupgradeneeded =
-                    () => {
-                        const database =
-                            request.result;
-
-                        if (
-                            !database
-                                .objectStoreNames
-                                .contains(
-                                    this.imageStore
-                                )
-                        ) {
-                            database
-                                .createObjectStore(
-                                    this.imageStore,
-                                    {
-                                        keyPath:
-                                            "id"
-                                    }
-                                );
-                        }
-                    };
-
-                request.onsuccess =
-                    () =>
-                        resolve(
-                            request.result
-                        );
-
-                request.onerror =
-                    () =>
-                        reject(
-                            request.error ||
-                            new Error(
-                                "IndexedDB could not be opened."
-                            )
-                        );
-
-                request.onblocked =
-                    () =>
-                        reject(
-                            new Error(
-                                "Wallpaper storage is blocked by another Discord window."
-                            )
-                        );
+        const React = this.api.React;
+        this.api.UI.showConfirmationModal(
+            "DM Wallpaper",
+            React.createElement(WallpaperEditor, {plugin: this, channelId}),
+            {
+                confirmText: "Done",
+                cancelText: "Close"
             }
         );
     }
 
-    withImageStore(
-        mode,
-        operation
-    ) {
-        if (!this.db) {
-            return Promise.reject(
-                new Error(
-                    "Wallpaper storage is unavailable."
-                )
-            );
-        }
-
-        return new Promise(
-            (
-                resolve,
-                reject
-            ) => {
-                const transaction =
-                    this.db.transaction(
-                        this.imageStore,
-                        mode
-                    );
-
-                const store =
-                    transaction
-                        .objectStore(
-                            this.imageStore
-                        );
-
-                let result;
-
-                try {
-                    result =
-                        operation(
-                            store
-                        );
-                }
-                catch (error) {
-                    reject(error);
-
-                    return;
-                }
-
-                transaction.oncomplete =
-                    () =>
-                        resolve(
-                            result?.result ??
-                            result
-                        );
-
-                transaction.onerror =
-                    () =>
-                        reject(
-                            transaction.error ||
-                            new Error(
-                                "Wallpaper storage operation failed."
-                            )
-                        );
-
-                transaction.onabort =
-                    () =>
-                        reject(
-                            transaction.error ||
-                            new Error(
-                                "Wallpaper storage operation was cancelled."
-                            )
-                        );
-            }
-        );
-    }
-
-    getImageRecord(channelId) {
-        return new Promise(
-            (
-                resolve,
-                reject
-            ) => {
-                if (!this.db) {
-                    reject(
-                        new Error(
-                            "Wallpaper storage is unavailable."
-                        )
-                    );
-
-                    return;
-                }
-
-                const transaction =
-                    this.db.transaction(
-                        this.imageStore,
-                        "readonly"
-                    );
-
-                const request =
-                    transaction
-                        .objectStore(
-                            this.imageStore
-                        )
-                        .get(
-                            channelId
-                        );
-
-                request.onsuccess =
-                    () =>
-                        resolve(
-                            request.result ||
-                            null
-                        );
-
-                request.onerror =
-                    () =>
-                        reject(
-                            request.error ||
-                            new Error(
-                                "Wallpaper could not be read."
-                            )
-                        );
-            }
-        );
-    }
-
-    putImageRecord(
-        channelId,
-        blob,
-        meta = {}
-    ) {
-        return this.withImageStore(
-            "readwrite",
-            store =>
-                store.put({
-                    id:
-                        channelId,
-
-                    blob,
-
-                    name:
-                        meta.name ||
-                        "wallpaper",
-
-                    type:
-                        meta.type ||
-                        blob.type ||
-                        "application/octet-stream",
-
-                    size:
-                        blob.size,
-
-                    originalSize:
-                        meta.originalSize ||
-                        blob.size,
-
-                    width:
-                        meta.width ||
-                        null,
-
-                    height:
-                        meta.height ||
-                        null,
-
-                    updatedAt:
-                        Date.now()
-                })
-        );
-    }
-
-    deleteImageRecord(channelId) {
-        return this.withImageStore(
-            "readwrite",
-            store =>
-                store.delete(
-                    channelId
-                )
-        );
-    }
-
-    clearImageRecords() {
-        return this.withImageStore(
-            "readwrite",
-            store =>
-                store.clear()
-        );
-    }
-
-    getAllImageRecords() {
-        return new Promise(
-            (
-                resolve,
-                reject
-            ) => {
-                if (!this.db) {
-                    reject(
-                        new Error(
-                            "Wallpaper storage is unavailable."
-                        )
-                    );
-
-                    return;
-                }
-
-                const transaction =
-                    this.db.transaction(
-                        this.imageStore,
-                        "readonly"
-                    );
-
-                const request =
-                    transaction
-                        .objectStore(
-                            this.imageStore
-                        )
-                        .getAll();
-
-                request.onsuccess =
-                    () =>
-                        resolve(
-                            request.result ||
-                            []
-                        );
-
-                request.onerror =
-                    () =>
-                        reject(
-                            request.error ||
-                            new Error(
-                                "Wallpaper storage could not be inspected."
-                            )
-                        );
-            }
-        );
-    }
-
-    getSettingsPanel() {
-        const panel =
-            document.createElement(
-                "div"
-            );
-
-        panel.className =
-            "dmw-settings";
-
-        panel.innerHTML = `
-            <section class="dmw-settings-card">
-                <h2>
-                    DM Wallpapers
-                </h2>
-
-                <p>
-                    Wallpapers are stored locally in IndexedDB.
-                    Images are never uploaded by this plugin.
-                </p>
-
-                <div class="dmw-settings-stats">
-                    <div>
-                        <span>
-                            Saved wallpapers
-                        </span>
-
-                        <strong data-count>
-                            …
-                        </strong>
-                    </div>
-
-                    <div>
-                        <span>
-                            Storage used
-                        </span>
-
-                        <strong data-size>
-                            …
-                        </strong>
-                    </div>
-                </div>
-
-                <button
-                    class="dmw-action dmw-action-danger"
-                    type="button"
-                >
-                    Delete all wallpapers
-                </button>
-            </section>
-        `;
-
-        const count =
-            panel.querySelector(
-                "[data-count]"
-            );
-
-        const size =
-            panel.querySelector(
-                "[data-size]"
-            );
-
-        const deleteAll =
-            panel.querySelector(
-                "button"
-            );
-
-        const updateStatistics =
-            async () => {
-                try {
-                    const records =
-                        await this
-                            .getAllImageRecords();
-
-                    count.textContent =
-                        String(
-                            records.length
-                        );
-
-                    size.textContent =
-                        this.formatBytes(
-                            records.reduce(
-                                (
-                                    total,
-                                    record
-                                ) =>
-                                    total +
-                                    Number(
-                                        record.size ||
-                                        record.blob
-                                            ?.size ||
-                                        0
-                                    ),
-
-                                0
-                            )
-                        );
-                }
-                catch (_) {
-                    count.textContent =
-                        "Unavailable";
-
-                    size.textContent =
-                        "Unavailable";
-                }
-            };
-
-        deleteAll.addEventListener(
-            "click",
-            () => {
-                BdApi.UI
-                    .showConfirmationModal(
-                        "Delete all DM wallpapers?",
-                        "Every stored wallpaper and all wallpaper settings will be permanently removed from this device.",
-                        {
-                            danger: true,
-
-                            confirmText:
-                                "Delete all",
-
-                            cancelText:
-                                "Cancel",
-
-                            onConfirm:
-                                async () => {
-                                    try {
-                                        this.closeModal({
-                                            restore: false
-                                        });
-
-                                        await this
-                                            .clearImageRecords();
-
-                                        this.configs =
-                                            {};
-
-                                        BdApi.Data.save(
-                                            this.name,
-                                            "configs",
-                                            {}
-                                        );
-
-                                        this.revokeCurrentImageUrl();
-
-                                        this.currentImageUrl =
-                                            null;
-
-                                        this.applyWallpaper(
-                                            this.defaults,
-                                            null
-                                        );
-
-                                        await updateStatistics();
-
-                                        BdApi.UI
-                                            .showToast(
-                                                "All DM wallpapers were deleted",
-                                                {
-                                                    type: "success"
-                                                }
-                                            );
-                                    }
-                                    catch (error) {
-                                        console.error(
-                                            `[${this.name}] Could not clear storage`,
-                                            error
-                                        );
-
-                                        BdApi.UI
-                                            .showToast(
-                                                "Could not delete all wallpapers",
-                                                {
-                                                    type: "error"
-                                                }
-                                            );
-                                    }
-                                }
-                        }
-                    );
-            }
-        );
-
-        void updateStatistics();
-
-        return panel;
-    }
-
-    unmountCurrent({
-        revokeImage = false
-    } = {}) {
-        this.cancelPendingWatchers();
-
-        this.unmountSurfaceOnly();
-
-        if (revokeImage) {
-            this.revokeCurrentImageUrl();
-        }
-    }
-
-    unmountSurfaceOnly() {
-        this.cancelRootWatch?.();
-        this.cancelButtonWatch?.();
-
-        this.cancelRootWatch =
-            null;
-
-        this.cancelButtonWatch =
-            null;
-
-        this.currentButton?.remove();
-
-        this.currentButton =
-            null;
-
-        this.currentBackground?.remove();
-
-        this.currentBackground =
-            null;
-
-        if (this.currentRoot) {
-            this.currentRoot
-                .classList
-                .remove(
-                    "dmw-root",
-                    "dmw-glass"
-                );
-
-            this.currentRoot
-                .style
-                .removeProperty(
-                    "--dmw-glass-percent"
-                );
-
-            this.currentRoot
-                .querySelector(
-                    ":scope > .dmw-background"
-                )
-                ?.remove();
-        }
-
-        this.currentRoot =
-            null;
-    }
-
-    cancelPendingWatchers() {
-        this.cancelWaitForChat?.();
-
-        this.cancelWaitForChat =
-            null;
-    }
-
-    revokeCurrentImageUrl() {
-        if (
-            this.currentImageUrl
-        ) {
-            URL.revokeObjectURL(
-                this.currentImageUrl
-            );
-
-            this.currentImageUrl =
-                null;
-        }
-    }
-
-    checkboxControl(
-        key,
-        label,
-        checked
-    ) {
-        return `
-            <label class="dmw-checkbox-control">
-                <span>
-                    ${this.escape(label)}
-                </span>
-
-                <input
-                    data-check="${this.escape(key)}"
-                    type="checkbox"
-                    ${
-                        checked
-                            ? "checked"
-                            : ""
-                    }
-                >
-            </label>
-        `;
-    }
-
-    rangeControl(
-        key,
-        label,
-        min,
-        max,
-        value,
-        suffix
-    ) {
-        return `
-            <label class="dmw-range-control">
-                <span>
-                    <b>
-                        ${this.escape(label)}
-                    </b>
-
-                    <i data-value="${this.escape(key)}">
-                        ${Number(value)}${this.escape(suffix)}
-                    </i>
-                </span>
-
-                <input
-                    data-range="${this.escape(key)}"
-                    data-suffix="${this.escape(suffix)}"
-                    type="range"
-                    min="${Number(min)}"
-                    max="${Number(max)}"
-                    value="${Number(value)}"
-                >
-            </label>
-        `;
-    }
-
-    selectControl(
-        key,
-        label,
-        options,
-        selected
-    ) {
-        const items =
-            options
-                .map(([
-                    value,
-                    text
-                ]) => `
-                    <option
-                        value="${this.escape(value)}"
-                        ${
-                            value === selected
-                                ? "selected"
-                                : ""
-                        }
-                    >
-                        ${this.escape(text)}
-                    </option>
-                `)
-                .join("");
-
-        return `
-            <label class="dmw-select-control">
-                <span>
-                    ${this.escape(label)}
-                </span>
-
-                <select
-                    data-select="${this.escape(key)}"
-                >
-                    ${items}
-                </select>
-            </label>
-        `;
-    }
-
-    replaceExtension(
-        name,
-        extension
-    ) {
-        const clean =
-            String(
-                name ||
-                "wallpaper"
-            )
-            .replace(
-                /\.[^/.]+$/,
-                ""
-            );
-
-        return `${clean}.${extension}`;
-    }
-
-    normaliseHex(value) {
-        const text =
-            String(
-                value ||
-                ""
-            )
-            .trim();
-
-        return /^#[0-9a-f]{6}$/i
-            .test(text)
-                ? text
-                : "#000000";
-    }
-
-    clamp(
-        value,
-        min,
-        max
-    ) {
-        const number =
-            Number(value);
-
-        return Math.min(
-            max,
-            Math.max(
-                min,
-                Number.isFinite(
-                    number
-                )
-                    ? number
-                    : min
-            )
-        );
-    }
-
-    formatBytes(bytes) {
-        const value =
-            Number(bytes) ||
-            0;
-
-        if (
-            value < 1024
-        ) {
-            return `${value} B`;
-        }
-
-        if (
-            value <
-            1024 * 1024
-        ) {
-            return `${
-                (
-                    value /
-                    1024
-                ).toFixed(1)
-            } KB`;
-        }
-
-        return `${
-            (
-                value /
-                1024 /
-                1024
-            ).toFixed(1)
-        } MB`;
-    }
-
-    escape(value) {
-        return String(
-            value ??
-            ""
-        )
-        .replaceAll(
-            "&",
-            "&amp;"
-        )
-        .replaceAll(
-            "<",
-            "&lt;"
-        )
-        .replaceAll(
-            ">",
-            "&gt;"
-        )
-        .replaceAll(
-            '"',
-            "&quot;"
-        )
-        .replaceAll(
-            "'",
-            "&#039;"
-        );
-    }
-
-    css() {
-        return `
-            .dmw-root {
+    injectStyles() {
+        this.api.DOM.addStyle(this.styleId, `
+            .dmw-chat-host {
                 position: relative !important;
-                isolation: isolate !important;
-                overflow: hidden !important;
-                background: transparent !important;
-            }
-
-            .dmw-background {
-                position: absolute;
-                inset: 0;
-                z-index: 0;
-
+                isolation: isolate;
                 overflow: hidden;
-                pointer-events: none;
-
-                background: #000;
             }
 
-            .dmw-background-image,
-            .dmw-background-overlay {
+            .dmw-chat-host::before,
+            .dmw-chat-host::after {
+                content: "";
                 position: absolute;
-                inset: -32px;
+                pointer-events: none;
+                z-index: 0;
             }
 
-            .dmw-background-image {
+            .dmw-chat-host::before {
+                inset: -24px;
+                background-image: var(--dmw-image);
+                background-size: var(--dmw-fit, cover);
+                background-position: var(--dmw-position, center center);
                 background-repeat: no-repeat;
-                background-position: center;
-                background-size: cover;
-
-                transition:
-                    opacity .16s ease,
-                    filter .16s ease;
+                opacity: var(--dmw-opacity, .78);
+                filter: blur(var(--dmw-blur, 0px)) brightness(var(--dmw-brightness, 1)) saturate(var(--dmw-saturation, 1));
+                transition: opacity 180ms ease, filter 180ms ease;
             }
 
-            .dmw-background-overlay {
+            .dmw-chat-host::after {
                 inset: 0;
-
-                transition:
-                    opacity .16s ease,
-                    background-color .16s ease;
+                background: var(--dmw-overlay, #000000);
+                opacity: var(--dmw-dim, .38);
+                transition: opacity 180ms ease, background-color 180ms ease;
             }
 
-            .dmw-root > :not(.dmw-background) {
+            .dmw-chat-host > * {
                 position: relative;
                 z-index: 1;
             }
 
-            .dmw-root [class*="messagesWrapper_"],
-            .dmw-root [class*="scroller_"],
-            .dmw-root [class*="scrollerContent_"],
-            .dmw-root [data-list-id="chat-messages"],
-            .dmw-root [data-list-id="chat-messages"] > div {
-                background: transparent !important;
+            .dmw-chat-host,
+            .dmw-chat-host [class*="chatContent_"],
+            .dmw-chat-host [class*="messagesWrapper_"],
+            .dmw-chat-host [data-list-id="chat-messages"] {
+                background-color: transparent !important;
             }
 
-            .dmw-root.dmw-glass [class*="channelTextArea_"],
-            .dmw-root.dmw-glass [class*="scrollableContainer_"] {
-                background:
-                    color-mix(
-                        in srgb,
-                        var(--background-secondary)
-                        var(--dmw-glass-percent, 78%),
-                        transparent
-                    ) !important;
-
-                backdrop-filter:
-                    blur(16px)
-                    saturate(125%);
-
-                -webkit-backdrop-filter:
-                    blur(16px)
-                    saturate(125%);
+            .dmw-chat-host.dmw-glass [class*="channelTextArea_"] [class*="scrollableContainer_"],
+            .dmw-chat-host.dmw-glass [class*="channelTextArea_"] {
+                background: color-mix(in srgb, var(--background-secondary) var(--dmw-glass-strength, 78%), transparent) !important;
+                backdrop-filter: blur(16px) saturate(125%);
+                -webkit-backdrop-filter: blur(16px) saturate(125%);
             }
 
-            .dmw-button {
-                position: relative;
-
+            .dmw-toolbar-button {
+                display: flex;
+                align-items: center;
+                justify-content: center;
                 width: 32px;
                 height: 32px;
-                min-width: 32px;
-
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-
+                padding: 4px;
                 margin: 0 2px;
-                padding: 0;
-
                 border: 0;
-                border-radius: 8px;
-
-                color:
-                    var(
-                        --interactive-normal
-                    );
-
-                background:
-                    transparent;
-
+                border-radius: 4px;
+                color: var(--interactive-normal);
+                background: transparent;
                 cursor: pointer;
-
-                transition:
-                    background .14s ease,
-                    color .14s ease,
-                    transform .14s ease;
             }
 
-            .dmw-button:hover {
-                color:
-                    var(
-                        --interactive-hover
-                    );
-
-                background:
-                    var(
-                        --background-modifier-hover
-                    );
-
-                transform:
-                    translateY(-1px);
+            .dmw-toolbar-button:hover {
+                color: var(--interactive-hover);
+                background: var(--background-modifier-hover);
             }
 
-            .dmw-button-active {
-                color:
-                    var(
-                        --brand-500,
-                        #5865f2
-                    );
+            .dmw-toolbar-button:focus-visible {
+                outline: 2px solid var(--brand-500, #5865f2);
+                outline-offset: 2px;
             }
 
-            .dmw-button-active::after {
-                content: "";
-
-                position: absolute;
-                right: 3px;
-                bottom: 3px;
-
-                width: 6px;
-                height: 6px;
-
-                border-radius: 50%;
-
-                background:
-                    var(
-                        --status-positive,
-                        #23a55a
-                    );
-
-                box-shadow:
-                    0 0 0 2px
-                    var(
-                        --background-primary
-                    );
+            .dmw-editor,
+            .dmw-editor * {
+                box-sizing: border-box;
             }
 
-            .dmw-button-floating {
-                position: absolute !important;
-                right: 18px;
-                bottom: 88px;
-                z-index: 30 !important;
-
-                width: 42px;
-                height: 42px;
-
-                border-radius: 14px;
-
-                color:
-                    var(
-                        --interactive-normal
-                    );
-
-                background:
-                    var(
-                        --background-floating
-                    ) !important;
-
-                box-shadow:
-                    0 12px 35px
-                    rgba(
-                        0,
-                        0,
-                        0,
-                        .38
-                    );
-            }
-
-            .dmw-modal-layer {
-                position: fixed;
-                inset: 0;
-                z-index: 100000;
-
-                display: flex;
-                align-items: center;
-                justify-content: center;
-
-                padding: 24px;
-
-                background:
-                    rgba(
-                        0,
-                        0,
-                        0,
-                        .72
-                    );
-
-                backdrop-filter:
-                    blur(7px);
-
-                -webkit-backdrop-filter:
-                    blur(7px);
-            }
-
-            .dmw-modal {
-                width:
-                    min(
-                        920px,
-                        calc(
-                            100vw -
-                            48px
-                        )
-                    );
-
-                max-height:
-                    calc(
-                        100vh -
-                        48px
-                    );
-
+            .dmw-editor {
                 display: flex;
                 flex-direction: column;
-
-                overflow: hidden;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 20px;
-
-                color:
-                    var(
-                        --text-normal
-                    );
-
-                background:
-                    var(
-                        --modal-background,
-                        var(
-                            --background-primary
-                        )
-                    );
-
-                box-shadow:
-                    0 32px 100px
-                    rgba(
-                        0,
-                        0,
-                        0,
-                        .62
-                    );
-            }
-
-            .dmw-modal-header,
-            .dmw-modal-footer {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-
                 gap: 14px;
-                padding: 17px 20px;
+                width: 100%;
+                min-width: 0;
+                max-width: 100%;
+                padding: 4px 4px 0 0;
+                overflow-x: hidden;
+                color: var(--text-normal);
             }
 
-            .dmw-modal-header {
-                border-bottom:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-            }
-
-            .dmw-modal-header h2 {
-                margin: 0;
-
-                color:
-                    var(
-                        --header-primary
-                    );
-
-                font-size: 20px;
-                font-weight: 800;
-            }
-
-            .dmw-modal-header p {
-                margin: 4px 0 0;
-
-                color:
-                    var(
-                        --text-muted
-                    );
-
-                font-size: 13px;
-            }
-
-            .dmw-icon-button {
-                width: 36px;
-                height: 36px;
-
-                padding: 0;
-
-                border: 0;
-                border-radius: 10px;
-
-                color:
-                    var(
-                        --interactive-normal
-                    );
-
-                background:
-                    transparent;
-
-                cursor: pointer;
-
-                font-size: 23px;
-            }
-
-            .dmw-icon-button:hover {
-                color:
-                    var(
-                        --interactive-hover
-                    );
-
-                background:
-                    var(
-                        --background-modifier-hover
-                    );
-            }
-
-            .dmw-modal-content {
-                display: grid;
-
-                grid-template-columns:
-                    minmax(
-                        0,
-                        1.06fr
-                    )
-                    minmax(
-                        310px,
-                        .94fr
-                    );
-
-                gap: 18px;
-
-                min-height: 0;
-
-                padding: 20px;
-
-                overflow: auto;
-            }
-
-            .dmw-preview-column,
-            .dmw-options-column {
+            .dmw-editor-actions {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: stretch;
+                justify-content: flex-start;
+                gap: 8px;
+                width: 100%;
                 min-width: 0;
             }
 
-            .dmw-preview {
-                position: sticky;
-                top: 0;
-
-                height: 420px;
-
-                overflow: hidden;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 17px;
-
-                background:
-                    var(
-                        --background-secondary
-                    );
+            .dmw-editor-actions > * {
+                flex: 1 1 120px;
+                min-width: 0;
             }
 
-            .dmw-preview-image,
-            .dmw-preview-overlay {
-                position: absolute;
-                inset: -24px;
-            }
-
-            .dmw-preview-image {
-                background-repeat:
-                    no-repeat;
-
-                background-position:
-                    center;
-
-                background-size:
-                    cover;
-            }
-
-            .dmw-preview-overlay {
-                inset: 0;
-            }
-
-            .dmw-preview-interface {
-                position: absolute;
-                inset: 0;
-
-                display: flex;
-                flex-direction: column;
-                justify-content: space-between;
-
-                pointer-events: none;
-            }
-
-            .dmw-preview-title {
-                padding: 17px;
-
-                color: #fff;
-
-                font-weight: 800;
-
-                text-shadow:
-                    0 2px 12px
-                    rgba(
-                        0,
-                        0,
-                        0,
-                        .75
-                    );
-
-                background:
-                    linear-gradient(
-                        rgba(
-                            0,
-                            0,
-                            0,
-                            .66
-                        ),
-                        transparent
-                    );
-            }
-
-            .dmw-preview-messages {
+            .dmw-editor-row {
                 display: grid;
-
-                gap: 10px;
-                padding: 17px;
-            }
-
-            .dmw-preview-message {
-                width: 76%;
-
-                padding: 10px 12px;
-
-                border-radius: 12px;
-
-                color: #fff;
-
-                background:
-                    rgba(
-                        20,
-                        22,
-                        28,
-                        .72
-                    );
-
-                backdrop-filter:
-                    blur(10px);
-
-                -webkit-backdrop-filter:
-                    blur(10px);
-            }
-
-            .dmw-preview-message-self {
-                justify-self: end;
-
-                background:
-                    rgba(
-                        88,
-                        101,
-                        242,
-                        .78
-                    );
-            }
-
-            .dmw-drop-zone {
-                width: 100%;
-
-                display: flex;
-                flex-direction: column;
-
-                gap: 5px;
-
-                margin-top: 12px;
-                padding: 15px;
-
-                border:
-                    1px dashed
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 13px;
-
-                color:
-                    var(
-                        --text-muted
-                    );
-
-                background:
-                    transparent;
-
-                cursor: pointer;
-                text-align: center;
-
-                transition:
-                    border-color .14s ease,
-                    background .14s ease,
-                    color .14s ease;
-            }
-
-            .dmw-drop-zone:hover,
-            .dmw-drop-zone-active {
-                color:
-                    var(
-                        --text-normal
-                    );
-
-                border-color:
-                    var(
-                        --brand-500,
-                        #5865f2
-                    );
-
-                background:
-                    rgba(
-                        88,
-                        101,
-                        242,
-                        .1
-                    );
-            }
-
-            .dmw-drop-zone strong {
-                color:
-                    var(
-                        --header-primary
-                    );
-            }
-
-            .dmw-drop-zone span,
-            .dmw-drop-zone small {
-                font-size: 12px;
-            }
-
-            .dmw-option-card {
-                margin-bottom: 14px;
-                padding: 14px;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 15px;
-
-                background:
-                    var(
-                        --background-secondary
-                    );
-            }
-
-            .dmw-option-card h3 {
-                margin: 0 0 12px;
-
-                color:
-                    var(
-                        --header-secondary
-                    );
-
-                font-size: 11px;
-                font-weight: 900;
-                letter-spacing: .7px;
-            }
-
-            .dmw-checkbox-control,
-            .dmw-select-control,
-            .dmw-color-control {
-                min-height: 40px;
-
-                display: flex;
+                grid-template-columns: minmax(0, 1fr) auto;
                 align-items: center;
-                justify-content: space-between;
-
-                gap: 14px;
-
-                color:
-                    var(
-                        --text-normal
-                    );
-
-                font-size: 13px;
-            }
-
-            .dmw-checkbox-control +
-            .dmw-checkbox-control {
-                border-top:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-            }
-
-            .dmw-checkbox-control input {
-                width: 18px;
-                height: 18px;
-
-                accent-color:
-                    var(
-                        --brand-500,
-                        #5865f2
-                    );
-            }
-
-            .dmw-select-control {
-                align-items: stretch;
-                flex-direction: column;
-
-                gap: 7px;
-
-                margin-bottom: 12px;
-            }
-
-            .dmw-select-control:last-child {
-                margin-bottom: 0;
-            }
-
-            .dmw-select-control select {
-                width: 100%;
-
-                padding: 9px 10px;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 9px;
-
-                color:
-                    var(
-                        --text-normal
-                    );
-
-                background:
-                    var(
-                        --input-background,
-                        var(
-                            --background-tertiary
-                        )
-                    );
-            }
-
-            .dmw-range-control {
-                display: block;
-
-                margin-bottom: 13px;
-            }
-
-            .dmw-range-control > span {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-
                 gap: 12px;
-
-                margin-bottom: 7px;
-
-                font-size: 13px;
-            }
-
-            .dmw-range-control b {
-                font-weight: 500;
-            }
-
-            .dmw-range-control i {
-                color:
-                    var(
-                        --text-muted
-                    );
-
-                font-style: normal;
-            }
-
-            .dmw-range-control input {
                 width: 100%;
-
-                accent-color:
-                    var(
-                        --brand-500,
-                        #5865f2
-                    );
+                min-width: 0;
             }
 
-            .dmw-color-control input {
-                width: 44px;
-                height: 30px;
-
-                padding: 2px;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 8px;
-
-                background:
-                    transparent;
-
-                cursor: pointer;
+            .dmw-editor-row > :first-child {
+                min-width: 0;
+                overflow-wrap: anywhere;
             }
 
-            .dmw-modal-footer {
-                border-top:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
+            .dmw-editor-row input[type="checkbox"] {
+                flex: 0 0 auto;
             }
 
-            .dmw-footer-actions {
+            .dmw-editor-control {
                 display: flex;
-                gap: 9px;
+                flex-direction: column;
+                gap: 7px;
+                width: 100%;
+                min-width: 0;
             }
 
-            .dmw-action {
-                min-height: 38px;
+            .dmw-editor-label {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                width: 100%;
+                min-width: 0;
+                font-weight: 600;
+            }
 
-                padding: 0 15px;
+            .dmw-editor-label > :first-child {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
 
+            .dmw-editor-value {
+                flex: 0 0 auto;
+                color: var(--text-muted);
+                font-variant-numeric: tabular-nums;
+            }
+
+            .dmw-editor input[type="range"] {
+                display: block;
+                width: 100%;
+                min-width: 0;
+                max-width: 100%;
+                margin: 0;
+            }
+
+            .dmw-editor select,
+            .dmw-editor input[type="color"] {
+                min-height: 34px;
+                max-width: 100%;
+                border: 1px solid var(--background-modifier-accent);
+                border-radius: 4px;
+                color: var(--text-normal);
+                background: var(--input-background, var(--background-tertiary));
+            }
+
+            .dmw-editor select {
+                width: 160px;
+                min-width: 0;
+            }
+
+            .dmw-editor input[type="color"] {
+                width: 52px;
+                padding: 2px;
+            }
+
+            .dmw-editor-button {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-height: 34px;
+                padding: 7px 12px;
                 border: 0;
-                border-radius: 9px;
-
-                color:
-                    var(
-                        --text-normal
-                    );
-
-                background:
-                    var(
-                        --button-secondary-background,
-                        var(
-                            --background-modifier-selected
-                        )
-                    );
-
-                font-weight: 700;
+                border-radius: 4px;
+                color: var(--white-500, #fff);
+                background: var(--brand-500, #5865f2);
+                font-weight: 600;
+                line-height: 1.2;
+                text-align: center;
+                white-space: normal;
                 cursor: pointer;
             }
 
-            .dmw-action:hover:not(:disabled) {
-                filter:
-                    brightness(1.08);
+            .dmw-editor-button.danger {
+                background: var(--button-danger-background, #da373c);
             }
 
-            .dmw-action-primary {
-                color: #fff;
-
-                background:
-                    var(
-                        --brand-500,
-                        #5865f2
-                    );
+            .dmw-editor-button.secondary {
+                color: var(--text-normal);
+                background: var(--background-modifier-active);
             }
 
-            .dmw-action-danger {
-                color: #fff;
-
-                background:
-                    var(
-                        --status-danger,
-                        #da373c
-                    );
-            }
-
-            .dmw-action:disabled {
-                opacity: .45;
+            .dmw-editor-button:disabled {
+                opacity: .5;
                 cursor: not-allowed;
             }
 
-            .dmw-settings {
-                padding: 16px;
-
-                color:
-                    var(
-                        --text-normal
-                    );
-            }
-
-            .dmw-settings-card {
-                padding: 18px;
-
-                border:
-                    1px solid
-                    var(
-                        --background-modifier-accent
-                    );
-
-                border-radius: 15px;
-
-                background:
-                    var(
-                        --background-secondary
-                    );
-            }
-
-            .dmw-settings-card h2 {
-                margin: 0 0 7px;
-
-                color:
-                    var(
-                        --header-primary
-                    );
-            }
-
-            .dmw-settings-card p {
-                margin: 0 0 18px;
-
-                color:
-                    var(
-                        --text-muted
-                    );
-            }
-
-            .dmw-settings-stats {
-                display: grid;
-
-                grid-template-columns:
-                    repeat(
-                        2,
-                        minmax(
-                            0,
-                            1fr
-                        )
-                    );
-
-                gap: 10px;
-
-                margin-bottom: 17px;
-            }
-
-            .dmw-settings-stats > div {
-                display: flex;
-                flex-direction: column;
-
-                gap: 5px;
-                padding: 13px;
-
-                border-radius: 11px;
-
-                background:
-                    var(
-                        --background-primary
-                    );
-            }
-
-            .dmw-settings-stats span {
-                color:
-                    var(
-                        --text-muted
-                    );
-
+            .dmw-editor-note {
+                color: var(--text-muted);
                 font-size: 12px;
+                line-height: 1.4;
             }
-
-            .dmw-settings-stats strong {
-                color:
-                    var(
-                        --header-primary
-                    );
-
-                font-size: 18px;
-            }
-
-            @media (
-                max-width: 780px
-            ) {
-                .dmw-modal-content {
-                    grid-template-columns:
-                        1fr;
-                }
-
-                .dmw-preview {
-                    position: relative;
-
-                    height: 330px;
-                }
-
-                .dmw-modal-footer {
-                    align-items: stretch;
-                    flex-direction: column;
-                }
-
-                .dmw-footer-actions {
-                    width: 100%;
-                }
-
-                .dmw-footer-actions
-                .dmw-action {
-                    flex: 1;
-                }
-            }
-        `;
+        `);
     }
 };
+
+class WallpaperStorage {
+    constructor(databaseName) {
+        this.databaseName = databaseName;
+        this.db = null;
+        this.isAvailable = false;
+    }
+
+    open() {
+        if (this.db) return Promise.resolve();
+
+        return new Promise((resolve, reject) => {
+            const request = indexedDB.open(this.databaseName, 1);
+
+            request.onupgradeneeded = () => {
+                const db = request.result;
+                if (!db.objectStoreNames.contains("images")) {
+                    db.createObjectStore("images", {keyPath: "id"});
+                }
+            };
+
+            request.onsuccess = () => {
+                this.db = request.result;
+                this.isAvailable = true;
+                this.db.onversionchange = () => this.close();
+                resolve();
+            };
+
+            request.onerror = () => reject(request.error ?? new Error("IndexedDB could not be opened."));
+            request.onblocked = () => reject(new Error("IndexedDB upgrade was blocked."));
+        });
+    }
+
+    get(id) {
+        if (!this.db) return Promise.resolve(null);
+
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const transaction = this.db.transaction("images", "readonly");
+            const request = transaction.objectStore("images").get(id);
+
+            request.onsuccess = () => {
+                settled = true;
+                resolve(request.result ?? null);
+            };
+
+            request.onerror = () => {
+                settled = true;
+                reject(request.error ?? new Error("Wallpaper lookup failed."));
+            };
+
+            transaction.onabort = () => {
+                if (!settled) reject(transaction.error ?? new Error("Wallpaper lookup was aborted."));
+            };
+        });
+    }
+
+    put(id, blob) {
+        if (!this.db) return Promise.reject(new Error("Wallpaper storage is not open."));
+
+        return new Promise((resolve, reject) => {
+            const transaction = this.db.transaction("images", "readwrite");
+            transaction.objectStore("images").put({id, blob, updatedAt: Date.now()});
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error ?? new Error("Wallpaper save failed."));
+            transaction.onabort = () => reject(transaction.error ?? new Error("Wallpaper save was aborted."));
+        });
+    }
+
+    remove(id) {
+        if (!this.db) return Promise.reject(new Error("Wallpaper storage is not open."));
+
+        return new Promise((resolve, reject) => {
+            const transaction = this.db.transaction("images", "readwrite");
+            transaction.objectStore("images").delete(id);
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error ?? new Error("Wallpaper removal failed."));
+            transaction.onabort = () => reject(transaction.error ?? new Error("Wallpaper removal was aborted."));
+        });
+    }
+
+    close() {
+        this.db?.close();
+        this.db = null;
+        this.isAvailable = false;
+    }
+}
+
+function WallpaperEditor({plugin, channelId}) {
+    const React = plugin.api.React;
+    const {UI, Logger} = plugin.api;
+    const [settings, setSettings] = React.useState(() => plugin.getSettings(channelId));
+    const [busy, setBusy] = React.useState(false);
+
+    const change = React.useCallback((key, value) => {
+        setSettings(previous => {
+            const next = plugin.updateSettings(channelId, {...previous, [key]: value});
+            return next;
+        });
+    }, [channelId, plugin]);
+
+    const upload = React.useCallback(async event => {
+        const input = event.currentTarget;
+        const file = input.files?.[0];
+        if (!file) return;
+
+        setBusy(true);
+        try {
+            const next = await plugin.setWallpaperImage(channelId, file);
+            setSettings(next);
+            UI.showToast("Wallpaper saved.", {type: "success"});
+        } catch (error) {
+            Logger.error("Could not save wallpaper.", error);
+            UI.showToast(error?.message || "Could not save the wallpaper.", {type: "error"});
+        } finally {
+            input.value = "";
+            setBusy(false);
+        }
+    }, [channelId, plugin, UI, Logger]);
+
+    const remove = React.useCallback(async () => {
+        setBusy(true);
+        try {
+            const next = await plugin.removeWallpaperImage(channelId);
+            setSettings(next);
+            UI.showToast("Wallpaper removed.", {type: "success"});
+        } catch (error) {
+            Logger.error("Could not remove wallpaper.", error);
+            UI.showToast(error?.message || "Could not remove the wallpaper.", {type: "error"});
+        } finally {
+            setBusy(false);
+        }
+    }, [channelId, plugin, UI, Logger]);
+
+    const reset = React.useCallback(() => {
+        setSettings(plugin.resetChannelSettings(channelId));
+        UI.showToast("Wallpaper settings reset.", {type: "success"});
+    }, [channelId, plugin, UI]);
+
+    const slider = (label, key, min, max, suffix = "") => React.createElement(
+        "div",
+        {className: "dmw-editor-control", key},
+        React.createElement(
+            "div",
+            {className: "dmw-editor-label"},
+            React.createElement("span", null, label),
+            React.createElement("span", {className: "dmw-editor-value"}, `${settings[key]}${suffix}`)
+        ),
+        React.createElement("input", {
+            type: "range",
+            min,
+            max,
+            value: settings[key],
+            onChange: event => change(key, Number(event.currentTarget.value))
+        })
+    );
+
+    return React.createElement(
+        "div",
+        {className: "dmw-editor"},
+        React.createElement(
+            "div",
+            {className: "dmw-editor-actions"},
+            React.createElement(
+                "label",
+                {className: "dmw-editor-button", "aria-disabled": busy},
+                busy ? "Processing…" : settings.hasImage ? "Replace image" : "Choose image",
+                React.createElement("input", {
+                    type: "file",
+                    hidden: true,
+                    disabled: busy,
+                    accept: [...plugin.acceptedImageTypes].join(","),
+                    onChange: upload
+                })
+            ),
+            settings.hasImage && React.createElement(
+                "button",
+                {type: "button", className: "dmw-editor-button danger", disabled: busy, onClick: remove},
+                "Remove"
+            ),
+            React.createElement(
+                "button",
+                {type: "button", className: "dmw-editor-button secondary", disabled: busy, onClick: reset},
+                "Reset settings"
+            )
+        ),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-row"},
+            React.createElement("span", null, "Enable wallpaper"),
+            React.createElement("input", {
+                type: "checkbox",
+                checked: settings.enabled,
+                disabled: !settings.hasImage,
+                onChange: event => change("enabled", event.currentTarget.checked)
+            })
+        ),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-row"},
+            React.createElement("span", null, "Glass message box"),
+            React.createElement("input", {
+                type: "checkbox",
+                checked: settings.glass,
+                onChange: event => change("glass", event.currentTarget.checked)
+            })
+        ),
+        slider("Image opacity", "opacity", 0, 100, "%"),
+        slider("Dark overlay", "dim", 0, 100, "%"),
+        slider("Blur", "blur", 0, 30, "px"),
+        slider("Brightness", "brightness", 25, 200, "%"),
+        slider("Saturation", "saturation", 0, 200, "%"),
+        slider("Glass strength", "glassStrength", 0, 100, "%"),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-row"},
+            React.createElement("label", {htmlFor: "dmw-fit"}, "Image fit"),
+            React.createElement(
+                "select",
+                {id: "dmw-fit", value: settings.fit, onChange: event => change("fit", event.currentTarget.value)},
+                React.createElement("option", {value: "cover"}, "Cover"),
+                React.createElement("option", {value: "contain"}, "Contain"),
+                React.createElement("option", {value: "auto"}, "Original size")
+            )
+        ),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-row"},
+            React.createElement("label", {htmlFor: "dmw-position"}, "Image position"),
+            React.createElement(
+                "select",
+                {id: "dmw-position", value: settings.position, onChange: event => change("position", event.currentTarget.value)},
+                React.createElement("option", {value: "center center"}, "Center"),
+                React.createElement("option", {value: "center top"}, "Top"),
+                React.createElement("option", {value: "center bottom"}, "Bottom"),
+                React.createElement("option", {value: "left center"}, "Left"),
+                React.createElement("option", {value: "right center"}, "Right")
+            )
+        ),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-row"},
+            React.createElement("label", {htmlFor: "dmw-overlay"}, "Overlay color"),
+            React.createElement("input", {
+                id: "dmw-overlay",
+                type: "color",
+                value: settings.overlayColor,
+                onChange: event => change("overlayColor", event.currentTarget.value)
+            })
+        ),
+        React.createElement(
+            "div",
+            {className: "dmw-editor-note"},
+            "Images stay on this device. PNG, JPG, WEBP, and GIF are supported up to 20 MB."
+        )
+    );
+}
